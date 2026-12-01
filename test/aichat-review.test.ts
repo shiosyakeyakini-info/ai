@@ -48,6 +48,19 @@ describe('aichat 返信系統の継承（査読指摘）', () => {
 		expect(gen.chatgpt).toHaveBeenCalledTimes(2);
 	});
 
+	test('コマンド語を含むだけの普通の会話文は、系統内なら aichat が応答する', async () => {
+		const h = createHarness();
+		const gen = stubGenerators(h.install());
+		const r1 = await start(h, 'q1');
+		await h.receive(h.addNote({ id: 'n1', text: 'この絵文字の意味は？', replyId: r1.id }));
+		expireAllTimers(h);
+		await h.receive(h.addNote({ id: 'n2', text: '@ai 独占禁止法って何', replyId: r1.id }));
+		await h.receive(h.addNote({ id: 'n3', text: '20d6 って何', replyId: r1.id }));
+		await flush();
+		expect(gen.chatgpt).toHaveBeenCalledTimes(4);
+		for (const id of ['n1', 'n2', 'n3']) expect(aiReplyTo(h, id)).toHaveLength(1);
+	});
+
 	test('中間ノートは直近の数件・文字数上限までに絞る', async () => {
 		const h = createHarness();
 		const gen = stubGenerators(h.install());

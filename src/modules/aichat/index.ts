@@ -6,6 +6,7 @@ import config from '@/config.js';
 import Friend from '@/friend.js';
 import urlToBase64 from '@/utils/url2base64.js';
 import urlToJson from '@/utils/url2json.js';
+import { katakanaToHiragana, hankakuToZenkaku } from '@/utils/japanese.js';
 import got from 'got';
 import loki from 'lokijs';
 import OpenAI from 'openai';
@@ -113,7 +114,7 @@ const OWN_AICHAT_POST = /^([\s\S]*) \((gemini|chatgpt|plamo)\) #aichat$/;
 const OPT_OUT_WORDS = ['ランダムトークやめて', '話しかけないで', 'ランダムトーク停止'];
 const OPT_IN_WORDS = ['また話しかけて', 'ランダムトーク再開', 'ランダムトークして'];
 // 起動語なしで系統を継承するときに横取りしない、aichat より後段のモジュールの明示コマンド
-// (各モジュールの mentionHook の判定に合わせる。自然な会話にも現れるタイマー等の時間表現は含めない)
+// (各モジュールの mentionHook の判定語。本文がこれらで始まる場合だけ譲る。自然な会話にも現れるタイマー等の時間表現は含めない)
 const OTHER_MODULE_COMMAND_WORDS = [
 	'占', 'うらな', '運勢', 'おみくじ',// fortune
 	'数当て', '数あて',// guessing-game
@@ -819,16 +820,25 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 		return null;
 	}
 
-	/** aichat より後段のモジュールの明示コマンドか */
+	/**
+	 * aichat より後段のモジュールの明示コマンドか。
+	 * 会話文に含まれるだけの語(「この絵文字の意味は？」等)で譲らないよう、本文がコマンドで始まる場合に限る
+	 */
 	@bindThis
 	private isOtherModuleCommand(msg: Message): boolean {
 		if (msg.text == null) return false;
-		const text = msg.extractedText.toLowerCase();
-		if (text.startsWith('remind') || text.startsWith('todo')) return true;// reminder
-		if (/[0-9]+[dD][0-9]+/.test(msg.text)) return true;// dice
-		if (/(^|[^a-z])ping([^a-z]|$)/i.test(msg.text)) return true;// ping
-		if (msg.text.includes('/poll')) return true;// poll
-		return msg.includes(OTHER_MODULE_COMMAND_WORDS);
+		const head = katakanaToHiragana(hankakuToZenkaku(msg.text.replace(/^(\s*@[\w.-]+(@[\w.-]+)?\s+)+/, '').trim())).toLowerCase();
+		if (head.startsWith('remind') || head.startsWith('todo')) return true;// reminder
+		// dice (dice モジュールが受け付ける範囲だけ)
+		const dice = /^([0-9]+)d([0-9]+)/.exec(head);
+		if (dice != null) {
+			const times = parseInt(dice[1], 10);
+			const faces = parseInt(dice[2], 10);
+			if (times >= 1 && times <= 10 && faces >= 2 && faces <= 1000) return true;
+		}
+		if (/^ping([^a-z]|$)/.test(head)) return true;// ping
+		if (head.startsWith('/poll') && msg.user.username === config.master) return true;// poll
+		return OTHER_MODULE_COMMAND_WORDS.some(word => head.startsWith(katakanaToHiragana(hankakuToZenkaku(word)).toLowerCase()));
 	}
 
 	/** 同じ role が連続する場合は1件にまとめる */
