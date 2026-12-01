@@ -885,7 +885,7 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 			this.log('Subscribe&Set Timer...');
 
 			// メンションをsubscribe
-			this.subscribeReply(reply.id, reply.id);
+			this.subscribeReply(reply.id, false, reply.id);
 
 			// タイマーセット
 			this.setTimeoutWithPersistence(TIMEOUT_TIME, {
