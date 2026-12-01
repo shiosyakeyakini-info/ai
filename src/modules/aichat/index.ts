@@ -99,6 +99,16 @@ const RANDOMTALK_DEFAULT_PROBABILITY = 0.02;// デフォルトのrandomTalk確�
 const TIMEOUT_TIME = 1000 * 60 * 60 * 0.5;// aichatの返信を監視する時間
 const RANDOMTALK_DEFAULT_INTERVAL = 1000 * 60 * 60 * 12;// デフォルトのrandomTalk間隔
 
+// 返信系統(aichatHist)の継承に関する設定
+const MAX_HISTORY = 10;// AIに渡す履歴の最大件数
+const CONVERSATION_PAGE_LIMIT = 100;// notes/conversation の1回あたりの取得件数(Misskeyの上限)
+const CONVERSATION_MAX_PAGES = 5;// 祖先を辿る最大ページ数(最大 500 件)
+const MAX_LINEAGE_RECORDS = 5000;// 永続化する藍の aichat 返答の最大件数(超えたら古い順に削除)
+// 藍自身が serifs.aichat.post で投稿した aichat 返答の形式
+const OWN_AICHAT_POST = /^([\s\S]*) \((gemini|chatgpt|plamo)\) #aichat$/;
+const OPT_OUT_WORDS = ['ランダムトークやめて', '話しかけないで', 'ランダムトーク停止'];
+const OPT_IN_WORDS = ['また話しかけて', 'ランダムトーク再開', 'ランダムトークして'];
+
 export default class extends Module {
 	public readonly name = 'aichat';
 	private aichatHist: loki.Collection<AiChatHist>;
@@ -512,7 +522,7 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 	@bindThis
 	private async mentionHook(msg: Message) {
 		// ランダムトークのオプトアウト処理
-		if (msg.includes(['ランダムトークやめて', '話しかけないで', 'ランダムトーク停止'])) {
+		if (msg.includes(OPT_OUT_WORDS)) {
 			const data = msg.friend.getPerModulesData(this);
 			data.optOutRandomTalk = true;
 			msg.friend.setPerModulesData(this, data);
@@ -521,7 +531,7 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 		}
 
 		// ランダムトークのオプトイン処理
-		if (msg.includes(['また話しかけて', 'ランダムトーク再開', 'ランダムトークして'])) {
+		if (msg.includes(OPT_IN_WORDS)) {
 			const data = msg.friend.getPerModulesData(this);
 			data.optOutRandomTalk = false;
 			msg.friend.setPerModulesData(this, data);
@@ -529,24 +539,17 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 			return { reaction: 'love' };
 		}
 
+		// 祖先に aichat の起点があれば、起動語が無くても aichat として継続する
+		const lineage = await this.resolveLineage(msg);
+		if (lineage != null) {
+			this.log('AiChat continued by lineage: ' + lineage.postId);
+			return await this.continueLineage(lineage, msg);
+		}
+
 		if (!msg.includes([this.name])) {
 			return false;
 		} else {
 			this.log('AiChat requested');
-		}
-
-		// msg.idをもとにnotes/conversationを呼び出し、会話中のidかチェック
-		const conversationData = await this.ai.api('notes/conversation', { noteId: msg.id });
-
-		// aichatHistに該当のポストが見つかった場合は会話中のためmentionHoonkでは対応しない
-		let exist : AiChatHist | null = null;
-		if (conversationData != undefined) {
-			for (const message of conversationData) {
-				exist = this.aichatHist.findOne({
-					postId: message.id
-				});
-				if (exist != null) return false;
-			}
 		}
 
 		// タイプを決定
@@ -594,49 +597,213 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 		this.log('contextHook...');
 		if (msg.text == null) return false;
 
-		// msg.idをもとにnotes/conversationを呼び出し、該当のidかチェック
-		const conversationData = await this.ai.api('notes/conversation', { noteId: msg.id });
+		// オプトアウト等の明示コマンドは mentionHook 側で処理させる
+		if (msg.includes(OPT_OUT_WORDS) || msg.includes(OPT_IN_WORDS)) return false;
 
-		// 結果がnullやサイズ0の場合は終了
-		if (conversationData == null || conversationData.length == 0 ) {
-			this.log('conversationData is nothing.');
+		const lineage = await this.resolveLineage(msg);
+		if (lineage == null) {
+			this.log('aichat lineage is not found.');
 			return false;
 		}
 
-		// aichatHistに該当のポストが見つからない場合は終了
-		let exist : AiChatHist | null = null;
-		for (const message of conversationData) {
-			exist = this.aichatHist.findOne({
-				postId: message.id
-			});
-			// 見つかった場合はそれを利用
-			if (exist != null) break;
-		}
-		if (exist == null) {
-			this.log('conversationData is not found.');
-			return false;
-		}
+		// 待受けと台帳は削除せずに回答する(失敗しても同じ返答への返信で再試行できる)
+		// 待受けは短期タイマー(timeoutCallback)でのみ解除する
+		this.log(lineage.type + ':' + lineage.postId);
+		return await this.continueLineage(lineage, msg);
+	}
 
-		// 見つかった場合はunsubscribe&removeし、回答。今回のでsubscribe,insert,timeout設定
-		this.log('unsubscribeReply & remove.');
-		this.log(exist.type + ':' + exist.postId);
-		if (exist.history) {
-			for (const his of exist.history) {
-				this.log(his.role + ':' + his.content);
-			}
-		}
-		this.unsubscribeReply(key);
-		this.aichatHist.remove(exist);
-
-		// AIに問い合わせ
-		const result = await this.handleAiChat(exist, msg);
-
+	/**
+	 * 継承した系統で回答する。
+	 * 失敗時も他のフックへ処理を流さない(二重に生成・エラー返信しないため)
+	 */
+	@bindThis
+	private async continueLineage(lineage: AiChatHist, msg: Message) {
+		const result = await this.handleAiChat(lineage, msg);
 		if (result) {
 			return {
 				reaction: 'like'
 			};
 		}
-		return false;
+		return {};
+	}
+
+	/**
+	 * 受信したノートの祖先系列に aichat の起点があれば、継承する設定と履歴を返す。
+	 * - 直接の親が台帳にあれば API を呼ばずにその時点の履歴を使う(別枝の履歴は混ざらない)
+	 * - そうでなければ notes/conversation を分割取得し、最も近い台帳上の藍の返答を探す
+	 * - 台帳に無い場合は、藍自身が投稿した aichat 返答の形式のノートを起点として認定する
+	 */
+	@bindThis
+	private async resolveLineage(msg: Message): Promise<AiChatHist | null> {
+		if (msg.isChat || msg.replyId == null) return null;
+
+		const direct = this.aichatHist.findOne({ postId: msg.replyId });
+		if (direct != null) return this.inheritLineage(direct, []);
+
+		let ancestors: any[];
+		try {
+			ancestors = await this.fetchAncestors(msg.id);
+		} catch (err: unknown) {
+			this.log('Failed to fetch ancestors: ' + (err instanceof Error ? err.message : String(err)));
+			return null;
+		}
+		// 念のため自分自身は除く(現在の質問を履歴に二重追加しない)
+		ancestors = ancestors.filter(note => note.id !== msg.id);
+
+		// ancestors は親から根に向かう順
+		for (let i = 0; i < ancestors.length; i++) {
+			const record = this.aichatHist.findOne({ postId: ancestors[i].id });
+			if (record != null) {
+				return this.inheritLineage(record, ancestors.slice(0, i).reverse());
+			}
+		}
+
+		// 台帳に無い過去の会話: 藍自身の aichat 返答を起点として認定する
+		let nearest = -1;
+		let earliest = -1;
+		for (let i = 0; i < ancestors.length; i++) {
+			if (this.parseOwnAichatPost(ancestors[i]) != null) {
+				if (nearest < 0) nearest = i;
+				earliest = i;
+			}
+		}
+		if (nearest < 0) return null;
+
+		const own = this.parseOwnAichatPost(ancestors[nearest])!;
+		// 最初の藍の返答と、その質問(親)から現在までを時間順に並べる
+		const segment = ancestors.slice(0, Math.min(earliest + 2, ancestors.length)).reverse();
+		return {
+			postId: ancestors[nearest].id,
+			createdAt: Date.now(),
+			type: own.type,
+			fromMention: true,
+			history: this.trimHistory(this.notesToHistory(segment)),
+		};
+	}
+
+	/**
+	 * 台帳の記録をもとに、今回の回答用の作業コピーを作る(台帳自体は変更しない)
+	 * @param after 記録された藍の返答より後、今回のノートより前の祖先(時間順)
+	 */
+	@bindThis
+	private inheritLineage(record: AiChatHist, after: any[]): AiChatHist {
+		const history = (record.history ?? []).map(h => ({ role: h.role, content: h.content }));
+		return {
+			postId: record.postId,
+			createdAt: Date.now(),
+			type: record.type,
+			api: record.api,
+			grounding: record.grounding,
+			fromMention: record.fromMention,
+			history: this.trimHistory(this.mergeHistory([...history, ...this.notesToHistory(after)])),
+		};
+	}
+
+	/**
+	 * notes/conversation を limit/offset で分割取得して祖先を集める(親から根の順)。
+	 * 取得ページ数に上限を設け、重複・循環・途中失敗を安全に扱う。
+	 */
+	@bindThis
+	private async fetchAncestors(noteId: string): Promise<any[]> {
+		const result: any[] = [];
+		const seen = new Set<string>([noteId]);
+		for (let page = 0; page < CONVERSATION_MAX_PAGES; page++) {
+			let data: any;
+			try {
+				data = await this.ai.api('notes/conversation', {
+					noteId: noteId,
+					limit: CONVERSATION_PAGE_LIMIT,
+					offset: page * CONVERSATION_PAGE_LIMIT,
+				});
+			} catch (err: unknown) {
+				// 1ページ目の失敗は呼出し元へ。以降の失敗は取得済みの範囲で判定する
+				if (page === 0) throw err;
+				this.log('Failed to fetch more ancestors: ' + (err instanceof Error ? err.message : String(err)));
+				break;
+			}
+			if (!Array.isArray(data) || data.length === 0) break;
+
+			let added = 0;
+			let foundRecord = false;
+			for (const note of data) {
+				if (note == null || typeof note.id !== 'string' || seen.has(note.id)) continue;
+				seen.add(note.id);
+				result.push(note);
+				added++;
+				if (this.aichatHist.findOne({ postId: note.id }) != null) foundRecord = true;
+			}
+			// 最後のページ、新しいノートが無い(循環・重複)、台帳上の起点が見つかった場合は終了
+			if (data.length < CONVERSATION_PAGE_LIMIT || added === 0 || foundRecord) break;
+			if (page === CONVERSATION_MAX_PAGES - 1) {
+				this.log('Ancestors are truncated at ' + result.length + ' notes.');
+			}
+		}
+		return result;
+	}
+
+	/**
+	 * 藍自身が投稿した aichat 返答の形式なら、本文とタイプを返す。
+	 * 他人の投稿や、本文に #aichat を含むだけの投稿は対象外。
+	 */
+	@bindThis
+	private parseOwnAichatPost(note: any): { text: string; type: string } | null {
+		if (note == null || note.userId !== this.ai.account.id || typeof note.text !== 'string') return null;
+		const m = OWN_AICHAT_POST.exec(note.text);
+		if (m == null) return null;
+		return { text: m[1].trim(), type: m[2] };
+	}
+
+	/** 質問文から、先頭のメンション・起動語・タイプ指定・グラウンディング指定を取り除く */
+	@bindThis
+	private cleanQuestionText(text: string): string {
+		return text
+			.replace(/^(\s*@[\w.-]+(@[\w.-]+)?\s+)+/, '')
+			.replace(RegExp(this.name, 'i'), '')
+			.replace(RegExp(KIGO + '(' + [GEMINI_FLASH, GEMINI_PRO, TYPE_GEMINI, TYPE_CHATGPT, TYPE_PLAMO].join('|') + ')', 'i'), '')
+			.replace(GROUNDING_TARGET, '')
+			.trim();
+	}
+
+	/** 時間順のノート列を AI 向けの履歴(user / model)に変換する */
+	@bindThis
+	private notesToHistory(notes: any[]): { role: string; content: string }[] {
+		const history: { role: string; content: string }[] = [];
+		for (const note of notes) {
+			if (note == null || typeof note.text !== 'string') continue;
+			let entry: { role: string; content: string };
+			if (note.userId === this.ai.account.id) {
+				const own = this.parseOwnAichatPost(note);
+				entry = { role: 'model', content: own != null ? own.text : note.text.trim() };
+			} else {
+				entry = { role: 'user', content: this.cleanQuestionText(note.text) };
+			}
+			if (entry.content.length === 0) continue;
+			history.push(entry);
+		}
+		return this.mergeHistory(history);
+	}
+
+	/** 同じ role が連続する場合は1件にまとめる */
+	@bindThis
+	private mergeHistory(history: { role: string; content: string }[]) {
+		const merged: { role: string; content: string }[] = [];
+		for (const entry of history) {
+			const last = merged[merged.length - 1];
+			if (last != null && last.role === entry.role) {
+				last.content += '\n' + entry.content;
+			} else {
+				merged.push({ role: entry.role, content: entry.content });
+			}
+		}
+		return merged;
+	}
+
+	/** 履歴を最大件数に収め、先頭が user になるようにする */
+	@bindThis
+	private trimHistory(history: { role: string; content: string }[]) {
+		const trimmed = history.slice(-MAX_HISTORY);
+		while (trimmed.length > 0 && trimmed[0].role !== 'user') trimmed.shift();
+		return trimmed;
 	}
 
 	@bindThis
@@ -786,7 +953,7 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 			case TYPE_GEMINI:
 				// geminiの場合、APIキーが必須
 				if (!config.geminiProApiKey) {
-					msg.reply(serifs.aichat.nothing(exist.type));
+					this.replySafely(msg, serifs.aichat.nothing(exist.type));
 					return false;
 				}
 				const base64Files: base64File[] = await this.note2base64File(msg.id);
@@ -811,7 +978,7 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 			case TYPE_PLAMO:
 				// PLaMoの場合、APIキーが必須
 				if (!config.pLaMoApiKey) {
-					msg.reply(serifs.aichat.nothing(exist.type));
+					this.replySafely(msg, serifs.aichat.nothing(exist.type));
 					return false;
 				}
 				aiChat = {
@@ -828,11 +995,11 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 			case TYPE_CHATGPT:
 				// ChatGPTの場合、APIキーが必須
 				if(!config.openAiApiKey) {
-					msg.reply(serifs.aichat.nothing(exist.type));
+					this.replySafely(msg, serifs.aichat.nothing(exist.type));
 					return false;
 				}
 				if(!config.openAiModel) {
-					msg.reply(serifs.aichat.nothing(exist.type));
+					this.replySafely(msg, serifs.aichat.nothing(exist.type));
 					return false;
 				}
 
@@ -850,60 +1017,75 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 				break;
 
 			default:
-				msg.reply(serifs.aichat.nothing(exist.type));
+				this.replySafely(msg, serifs.aichat.nothing(exist.type));
 				return false;
 		}
 
 		if (text == null || text == '') {
 			this.log('The result is invalid. It seems that tokens and other items need to be reviewed.')
-			msg.reply(serifs.aichat.error(exist.type));
+			this.replySafely(msg, serifs.aichat.error(exist.type));
 			return false;
 		}
 
 		this.log('Replying...');
-		msg.reply(serifs.aichat.post(text, exist.type)).then(reply => {
-			// 履歴に登録
-			if (!exist.history) {
-				exist.history = [];
-			}
-			exist.history.push({ role: 'user', content: question });
-			exist.history.push({ role: 'model', content: text });
-			// 履歴が10件を超えた場合、古いものを削除
-			if (exist.history.length > 10) {
-				exist.history.shift();
-			}
-			this.aichatHist.insertOne({
-				postId: reply.id,
-				createdAt: Date.now(),
-				type: exist.type,
-				api: aiChat.api,
-				history: exist.history,
-				grounding: exist.grounding,
-				fromMention: exist.fromMention,
-			});
+		let reply: any;
+		try {
+			reply = await msg.reply(serifs.aichat.post(text, exist.type));
+		} catch (err: unknown) {
+			// 投稿に失敗しても台帳と待受けは残るので、同じ返答への返信で再試行できる
+			this.log('Failed to post aichat reply: ' + (err instanceof Error ? err.message : String(err)));
+			return false;
+		}
+		// チャットは返信系統(ノート)の台帳・待受けの対象外
+		if (reply == null || msg.isChat) return true;
 
-			this.log('Subscribe&Set Timer...');
+		// 履歴に登録(この返答時点の履歴を返答ごとに保存し、枝分かれしても混ざらないようにする)
+		const history = (exist.history ?? []).map(h => ({ role: h.role, content: h.content }));
+		history.push({ role: 'user', content: question });
+		history.push({ role: 'model', content: text });
+		this.aichatHist.insertOne({
+			postId: reply.id,
+			createdAt: Date.now(),
+			type: exist.type,
+			api: aiChat.api,
+			history: this.trimHistory(history),
+			grounding: exist.grounding,
+			fromMention: exist.fromMention,
+		});
+		this.pruneLineageRecords();
 
-			// メンションをsubscribe
-			this.subscribeReply(reply.id, false, reply.id);
+		this.log('Subscribe&Set Timer...');
 
-			// タイマーセット
-			this.setTimeoutWithPersistence(TIMEOUT_TIME, {
-				id: reply.id
-			});
+		// 通常ノートとして返答への返信を待ち受ける(短期)
+		this.subscribeReply(reply.id, false, reply.id);
+
+		// タイマーセット
+		this.setTimeoutWithPersistence(TIMEOUT_TIME, {
+			id: reply.id
 		});
 		return true;
+	}
+
+	/** 台帳が大きくなりすぎないよう古いものから削除する(削除後も藍の投稿形式から認定できる) */
+	@bindThis
+	private pruneLineageRecords() {
+		const excess = this.aichatHist.count() - MAX_LINEAGE_RECORDS;
+		if (excess <= 0) return;
+		this.aichatHist.chain().simplesort('createdAt').limit(excess).remove();
+	}
+
+	/** 応答できない旨の返信。失敗しても例外を外へ出さない */
+	@bindThis
+	private replySafely(msg: Message, text: string) {
+		Promise.resolve(msg.reply(text)).catch((err: unknown) => {
+			this.log('Failed to reply: ' + (err instanceof Error ? err.message : String(err)));
+		});
 	}
 
 	@bindThis
 	private async timeoutCallback({id}) {
 		this.log('timeoutCallback...');
-		const exist = this.aichatHist.findOne({
-			postId: id
-		});
+		// 短期の待受けだけを解除する。返信系統の台帳(aichatHist)は残し、以後は祖先から認定する
 		this.unsubscribeReply(id);
-		if (exist != null) {
-			this.aichatHist.remove(exist);
-		}
 	}
 }

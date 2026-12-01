@@ -36,6 +36,8 @@ Misskey用の日本語Botです。
 ```
 `npm install` して `npm run build` して `npm start` すれば起動できます
 
+試験は `npm test` で実行できます(Jest。config.json は読まず、外部APIには接続しません)。
+
 ## Dockerで動かす
 まず適当なディレクトリに `git clone` します。
 次にそのディレクトリに `config.json` を作成します(example.jsonをコピーして作ってもOK)。中身は次のようにします:
