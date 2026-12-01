@@ -1,8 +1,6 @@
 import { jest } from '@jest/globals';
 import { createHarness, stubGenerators, AI_ID } from './harness.js';
 
-(globalThis as any).jest = jest;
-
 const flush = () => new Promise(r => setImmediate(r));
 
 describe('aichat 返信待受け', () => {

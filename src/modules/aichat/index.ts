@@ -103,11 +103,28 @@ const RANDOMTALK_DEFAULT_INTERVAL = 1000 * 60 * 60 * 12;// デフォルトのran
 const MAX_HISTORY = 10;// AIに渡す履歴の最大件数
 const CONVERSATION_PAGE_LIMIT = 100;// notes/conversation の1回あたりの取得件数(Misskeyの上限)
 const CONVERSATION_MAX_PAGES = 5;// 祖先を辿る最大ページ数(最大 500 件)
-const MAX_LINEAGE_RECORDS = 5000;// 永続化する藍の aichat 返答の最大件数(超えたら古い順に削除)
+const MAX_LINEAGE_RECORDS = 1000;// 永続化する藍の aichat 返答の最大件数(超えたら古い順に削除)
+const MAX_INTERMEDIATE_NOTES = 5;// 藍の返答より後の中間ノートを履歴に含める最大件数(直近から)
+const MAX_HISTORY_ENTRY_CHARS = 2000;// 履歴1件あたりの最大文字数
+// 履歴に含める第三者ノートの公開範囲
+const PUBLIC_VISIBILITIES = ['public', 'home'];
 // 藍自身が serifs.aichat.post で投稿した aichat 返答の形式
 const OWN_AICHAT_POST = /^([\s\S]*) \((gemini|chatgpt|plamo)\) #aichat$/;
 const OPT_OUT_WORDS = ['ランダムトークやめて', '話しかけないで', 'ランダムトーク停止'];
 const OPT_IN_WORDS = ['また話しかけて', 'ランダムトーク再開', 'ランダムトークして'];
+// 起動語なしで系統を継承するときに横取りしない、aichat より後段のモジュールの明示コマンド
+// (各モジュールの mentionHook の判定に合わせる。自然な会話にも現れるタイマー等の時間表現は含めない)
+const OTHER_MODULE_COMMAND_WORDS = [
+	'占', 'うらな', '運勢', 'おみくじ',// fortune
+	'数当て', '数あて',// guessing-game
+	'数取り',// kazutori
+	'リバーシ', 'オセロ', 'reversi', 'othello',// reversi
+	'迷路',// maze
+	'チャート',// chart
+	'フォロー', 'フォロバ', 'follow me',// follow
+	'顔文字', '絵文字', 'emoji', '福笑い',// emoji
+	'カスタム絵文字チェック', 'カスタムえもじチェック', 'カスタムえもじを調べて', 'カスタムえもじを確認',// check-custom-emojis
+];
 
 export default class extends Module {
 	public readonly name = 'aichat';
@@ -540,27 +557,22 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 		}
 
 		// 祖先に aichat の起点があれば、起動語が無くても aichat として継続する
-		const lineage = await this.resolveLineage(msg);
+		// (起動語が無く、後段モジュールの明示コマンドに当たる場合はそちらに任せる)
+		const hasKeyword = msg.includes([this.name]);
+		const lineage = (hasKeyword || !this.isOtherModuleCommand(msg)) ? await this.resolveLineage(msg) : null;
 		if (lineage != null) {
 			this.log('AiChat continued by lineage: ' + lineage.postId);
 			return await this.continueLineage(lineage, msg);
 		}
 
-		if (!msg.includes([this.name])) {
+		if (!hasKeyword) {
 			return false;
 		} else {
 			this.log('AiChat requested');
 		}
 
 		// タイプを決定
-		let type = TYPE_CHATGPT;
-		if (msg.includes([KIGO + TYPE_GEMINI])) {
-			type = TYPE_GEMINI;
-		} else if (msg.includes([KIGO + TYPE_CHATGPT])) {
-			type = TYPE_CHATGPT;
-		} else if (msg.includes([KIGO + TYPE_PLAMO])) {
-			type = TYPE_PLAMO;
-		}
+		const type = this.detectType(msg) ?? TYPE_CHATGPT;
 		const current : AiChatHist = {
 			postId: msg.id,
 			createdAt: Date.now(),// 適当なもの
@@ -599,6 +611,8 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 
 		// オプトアウト等の明示コマンドは mentionHook 側で処理させる
 		if (msg.includes(OPT_OUT_WORDS) || msg.includes(OPT_IN_WORDS)) return false;
+		// 起動語の無い後段モジュールの明示コマンドは、そのモジュールに任せる
+		if (!msg.includes([this.name]) && this.isOtherModuleCommand(msg)) return false;
 
 		const lineage = await this.resolveLineage(msg);
 		if (lineage == null) {
@@ -618,6 +632,12 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 	 */
 	@bindThis
 	private async continueLineage(lineage: AiChatHist, msg: Message) {
+		// 系統内でタイプが明示されたら利用先を切り替える(履歴は引き継ぐ)
+		const type = this.detectType(msg);
+		if (type != null && type !== lineage.type) {
+			lineage.type = type;
+			lineage.api = undefined;
+		}
 		const result = await this.handleAiChat(lineage, msg);
 		if (result) {
 			return {
@@ -635,10 +655,10 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 	 */
 	@bindThis
 	private async resolveLineage(msg: Message): Promise<AiChatHist | null> {
-		if (msg.isChat || msg.replyId == null) return null;
+		if (msg.isChat || msg.replyId == null || msg.text == null) return null;
 
 		const direct = this.aichatHist.findOne({ postId: msg.replyId });
-		if (direct != null) return this.inheritLineage(direct, []);
+		if (direct != null) return this.inheritLineage(direct, [], msg.userId);
 
 		let ancestors: any[];
 		try {
@@ -654,7 +674,7 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 		for (let i = 0; i < ancestors.length; i++) {
 			const record = this.aichatHist.findOne({ postId: ancestors[i].id });
 			if (record != null) {
-				return this.inheritLineage(record, ancestors.slice(0, i).reverse());
+				return this.inheritLineage(record, ancestors.slice(0, i).reverse(), msg.userId);
 			}
 		}
 
@@ -677,7 +697,7 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 			createdAt: Date.now(),
 			type: own.type,
 			fromMention: true,
-			history: this.trimHistory(this.notesToHistory(segment)),
+			history: this.trimHistory(this.notesToHistory(segment, msg.userId)),
 		};
 	}
 
@@ -686,7 +706,7 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 	 * @param after 記録された藍の返答より後、今回のノートより前の祖先(時間順)
 	 */
 	@bindThis
-	private inheritLineage(record: AiChatHist, after: any[]): AiChatHist {
+	private inheritLineage(record: AiChatHist, after: any[], questionerId: string): AiChatHist {
 		const history = (record.history ?? []).map(h => ({ role: h.role, content: h.content }));
 		return {
 			postId: record.postId,
@@ -695,7 +715,7 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 			api: record.api,
 			grounding: record.grounding,
 			fromMention: record.fromMention,
-			history: this.trimHistory(this.mergeHistory([...history, ...this.notesToHistory(after)])),
+			history: this.trimHistory(this.mergeHistory([...history, ...this.notesToHistory(after.slice(-MAX_INTERMEDIATE_NOTES), questionerId)])),
 		};
 	}
 
@@ -764,23 +784,51 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 			.trim();
 	}
 
-	/** 時間順のノート列を AI 向けの履歴(user / model)に変換する */
+	/**
+	 * 時間順のノート列を AI 向けの履歴(user / model)に変換する
+	 * - 藍のノートは aichat 返答の形式のものだけを model とする(エラー返信や他モジュールの返信は除く)
+	 * - 質問者以外の第三者のノートは公開範囲が public / home のものだけを含める
+	 */
 	@bindThis
-	private notesToHistory(notes: any[]): { role: string; content: string }[] {
+	private notesToHistory(notes: any[], questionerId: string): { role: string; content: string }[] {
 		const history: { role: string; content: string }[] = [];
 		for (const note of notes) {
 			if (note == null || typeof note.text !== 'string') continue;
 			let entry: { role: string; content: string };
 			if (note.userId === this.ai.account.id) {
 				const own = this.parseOwnAichatPost(note);
-				entry = { role: 'model', content: own != null ? own.text : note.text.trim() };
+				if (own == null) continue;
+				entry = { role: 'model', content: own.text };
 			} else {
+				if (note.userId !== questionerId && !PUBLIC_VISIBILITIES.includes(note.visibility)) continue;
 				entry = { role: 'user', content: this.cleanQuestionText(note.text) };
 			}
 			if (entry.content.length === 0) continue;
+			entry.content = entry.content.slice(0, MAX_HISTORY_ENTRY_CHARS);
 			history.push(entry);
 		}
 		return this.mergeHistory(history);
+	}
+
+	/** 本文に明示されたタイプ指定(&gemini 等)を返す */
+	@bindThis
+	private detectType(msg: Message): string | null {
+		if (msg.includes([KIGO + TYPE_GEMINI])) return TYPE_GEMINI;
+		if (msg.includes([KIGO + TYPE_CHATGPT])) return TYPE_CHATGPT;
+		if (msg.includes([KIGO + TYPE_PLAMO])) return TYPE_PLAMO;
+		return null;
+	}
+
+	/** aichat より後段のモジュールの明示コマンドか */
+	@bindThis
+	private isOtherModuleCommand(msg: Message): boolean {
+		if (msg.text == null) return false;
+		const text = msg.extractedText.toLowerCase();
+		if (text.startsWith('remind') || text.startsWith('todo')) return true;// reminder
+		if (/[0-9]+[dD][0-9]+/.test(msg.text)) return true;// dice
+		if (/(^|[^a-z])ping([^a-z]|$)/i.test(msg.text)) return true;// ping
+		if (msg.text.includes('/poll')) return true;// poll
+		return msg.includes(OTHER_MODULE_COMMAND_WORDS);
 	}
 
 	/** 同じ role が連続する場合は1件にまとめる */
@@ -790,7 +838,8 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 		for (const entry of history) {
 			const last = merged[merged.length - 1];
 			if (last != null && last.role === entry.role) {
-				last.content += '\n' + entry.content;
+				// 上限を超える場合は古い側を切り捨てる
+				last.content = (last.content + '\n' + entry.content).slice(-MAX_HISTORY_ENTRY_CHARS);
 			} else {
 				merged.push({ role: entry.role, content: entry.content });
 			}
@@ -913,6 +962,7 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 		}
 		const reName = RegExp(this.name, 'i');
 		let reKigoType = RegExp(KIGO + exist.type, 'i');
+		if (msg.text == null) return false;
 		const extractedText = msg.extractedText;
 		if (extractedText == undefined || extractedText.length == 0) return false;
 

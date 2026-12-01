@@ -1,3 +1,4 @@
+import { jest } from '@jest/globals';
 import loki from 'lokijs';
 import 藍 from '@/ai.js';
 import Message from '@/message.js';
@@ -23,7 +24,7 @@ export type ApiHandler = (endpoint: string, param: any) => any;
  * 実際の 藍 クラス（ai.ts）のプロトタイプを使い、
  * Misskey API の境界だけをメモリ上の偽物に置き換えた試験環境
  */
-export function createHarness(opts: { db?: loki; conversationPageLimit?: number } = {}) {
+export function createHarness(opts: { db?: loki } = {}) {
 	const db = opts.db ?? new loki('test.json');
 	const notes = new Map<string, FakeNote>();
 	const calls: { endpoint: string; param: any }[] = [];
@@ -126,7 +127,7 @@ export function createHarness(opts: { db?: loki; conversationPageLimit?: number 
 
 /** 生成AIの呼出し境界だけを差し替える（外部 API は叩かない） */
 export function stubGenerators(mod: any) {
-	const chatgpt = jest.fn(async (_aiChat: any) => 'ChatGPTの返答');
+	const chatgpt = jest.fn(async (_aiChat: any): Promise<string | null> => 'ChatGPTの返答');
 	const gemini = jest.fn(async (_aiChat: any, _files: any) => 'Geminiの返答');
 	const plamo = jest.fn(async (_aiChat: any) => 'PLaMoの返答');
 	Object.defineProperty(mod, 'genTextByChatGPT', { value: chatgpt, configurable: true, writable: true });

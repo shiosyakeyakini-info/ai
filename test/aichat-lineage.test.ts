@@ -2,8 +2,6 @@ import { jest } from '@jest/globals';
 import loki from 'lokijs';
 import { createHarness, stubGenerators, AI_ID } from './harness.js';
 
-(globalThis as any).jest = jest;
-
 const flush = async () => {
 	for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
 };
