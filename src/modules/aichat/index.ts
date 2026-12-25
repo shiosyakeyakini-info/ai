@@ -9,6 +9,7 @@ import urlToJson from '@/utils/url2json.js';
 import { katakanaToHiragana, hankakuToZenkaku } from '@/utils/japanese.js';
 import got from 'got';
 import loki from 'lokijs';
+import type { Emoji } from '@/misskey/emoji.js';
 import OpenAI from 'openai';
 import { ChatModel } from 'openai/resources.mjs';
 
@@ -99,6 +100,7 @@ const PLAMO_API = 'https://platform.preferredai.jp/api/completion/v1/chat/comple
 const RANDOMTALK_DEFAULT_PROBABILITY = 0.02;// デフォルトのrandomTalk確率
 const TIMEOUT_TIME = 1000 * 60 * 60 * 0.5;// aichatの返信を監視する時間
 const RANDOMTALK_DEFAULT_INTERVAL = 1000 * 60 * 60 * 12;// デフォルトのrandomTalk間隔
+const EMOJI_DEFAULT_UPDATE_INTERVAL = 1000 * 60 * 60 * 24;// デフォルトのカスタム絵文字一覧の更新間隔
 
 // 返信系統(aichatHist)の継承に関する設定
 const MAX_HISTORY = 10;// AIに渡す履歴の最大件数
@@ -132,6 +134,9 @@ export default class extends Module {
 	private aichatHist: loki.Collection<AiChatHist>;
 	private randomTalkProbability: number = RANDOMTALK_DEFAULT_PROBABILITY;
 	private randomTalkIntervalMinutes: number = RANDOMTALK_DEFAULT_INTERVAL;
+	private emojiAliases: Map<string, string[]> = new Map();
+	private emojiAliasesFetchedAt: number = 0;
+	private emojiUpdateInterval: number = EMOJI_DEFAULT_UPDATE_INTERVAL;
 
 	@bindThis
 	public install() {
@@ -146,6 +151,10 @@ export default class extends Module {
 		// ランダムトーク間隔(分)は設定されていればそちらを採用(設定がなければデフォルトを採用)
 		if (config.aichatRandomTalkIntervalMinutes != undefined && !Number.isNaN(Number.parseInt(config.aichatRandomTalkIntervalMinutes))) {
 			this.randomTalkIntervalMinutes = 1000 * 60 * Number.parseInt(config.aichatRandomTalkIntervalMinutes);
+		}
+		// 絵文字データの更新間隔(分)は設定されていればそちらを採用(emoji-reactと共通の設定)
+		if (config.aichatEmojiUpdateIntervalMinutes != undefined && !Number.isNaN(config.aichatEmojiUpdateIntervalMinutes)) {
+			this.emojiUpdateInterval = 1000 * 60 * config.aichatEmojiUpdateIntervalMinutes;
 		}
 		this.log('aichatRandomTalkEnabled:' + config.aichatRandomTalkEnabled);
 		this.log('randomTalkProbability:' + this.randomTalkProbability);
@@ -374,6 +383,58 @@ export default class extends Module {
 			}
 		}
 		return null;
+	}
+
+	/**
+	 * カスタム絵文字名とエイリアスの対応表を取得します(一定時間キャッシュ)
+	 */
+	@bindThis
+	private async getEmojiAliases() {
+		if (Date.now() - this.emojiAliasesFetchedAt < this.emojiUpdateInterval) return this.emojiAliases;
+
+		try {
+			const res = await this.ai.api('emojis') as { emojis: Emoji[] };
+			this.emojiAliases = new Map(res.emojis.map(emoji => [
+				emoji.name ?? '',
+				// エイリアス未設定の絵文字は空文字が入っていることがあるため除外
+				(emoji.aliases ?? []).map(alias => alias.trim()).filter(alias => alias !== '' && alias !== emoji.name),
+			]));
+			this.emojiAliasesFetchedAt = Date.now();
+		} catch (err: unknown) {
+			// 絵文字の情報は補足でしかないので、取得できなくても会話は続ける
+			this.log('Error By API(emojis)');
+			if (err instanceof Error) {
+				this.log(`${err.name}\n${err.message}`);
+			}
+		}
+		return this.emojiAliases;
+	}
+
+	/**
+	 * 文中のカスタム絵文字の意味(エイリアス)をAIに伝えるための文章を生成します
+	 */
+	@bindThis
+	private async genEmojiPrompt(texts: string[]) {
+		const names = new Set<string>();
+		for (const text of texts) {
+			for (const match of text.matchAll(/(?<![a-z0-9]):([a-z0-9_+-]+):(?![a-z0-9])/gi)) {
+				names.add(match[1]);
+			}
+		}
+		if (names.size === 0) return '';
+
+		const emojiAliases = await this.getEmojiAliases();
+		const descriptions: string[] = [];
+		for (const name of names) {
+			const aliases = emojiAliases.get(name);
+			if (aliases && aliases.length > 0) {
+				descriptions.push(`:${name}: => ${aliases.join(', ')}`);
+			}
+		}
+		if (descriptions.length === 0) return '';
+
+		return '\n文中の「:名前:」という表記はカスタム絵文字である。それぞれの別名は次の通りなので、絵文字の意味を理解するための参考にすること(別名の一覧自体には言及しないこと)。\n'
+			+ descriptions.join('\n') + '\n';
 	}
 
 	@bindThis
@@ -1009,6 +1070,8 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 							.replace(reKigoType, '')
 							.replace(GROUNDING_TARGET, '')
 							.trim();
+		// 履歴(引用を含む)に登場する絵文字も対象とする
+		const historyTexts = (exist.history ?? []).map(entry => entry.content);
 		switch (exist.type) {
 			case TYPE_GEMINI:
 				// geminiの場合、APIキーが必須
@@ -1019,7 +1082,7 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 				const base64Files: base64File[] = await this.note2base64File(msg.id);
 				aiChat = {
 					question: question,
-					prompt: prompt,
+					prompt: prompt + await this.genEmojiPrompt([...historyTexts, question]),
 					api: GEMINI_20_FLASH_API,
 					key: config.geminiProApiKey,
 					history: exist.history,
@@ -1043,7 +1106,7 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 				}
 				aiChat = {
 					question: msg.text,
-					prompt: prompt,
+					prompt: prompt + await this.genEmojiPrompt([msg.text]),
 					api: PLAMO_API,
 					key: config.pLaMoApiKey,
 					history: exist.history,
@@ -1065,7 +1128,7 @@ Unicodeの絵文字は用いずに、必ず以下のショートコードを文�
 
 				aiChat = {
 					question: question,
-					prompt: prompt,
+					prompt: prompt + await this.genEmojiPrompt([...historyTexts, question]),
 					key: config.openAiApiKey,
 					model: config.openAiModel as ChatModel,
 					history: exist.history,
